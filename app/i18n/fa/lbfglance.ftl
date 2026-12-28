@@ -1,0 +1,13 @@
+app-title = LBF Glance
+tray-tip = LBF Glance — در File Explorer پرونده‌ای را انتخاب کنید و Space بزنید
+open = باز کردن
+kind-folder = پوشه
+folder-counting = در حال شمارش…
+folder-summary = { $files } پرونده، { $folders } پوشه، { $size }
+menu-autostart = اجرا همراه با ویندوز
+menu-about = دربارهٔ LBF Glance
+menu-exit = خروج
+col-name = نام
+col-size = اندازه
+col-packed = فشرده
+archive-summary = { $files } پرونده، { $size }

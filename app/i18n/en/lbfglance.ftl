@@ -1,0 +1,13 @@
+app-title = LBF Glance
+tray-tip = LBF Glance — select a file in Explorer and press Space
+open = Open
+kind-folder = Folder
+folder-counting = Counting…
+folder-summary = { $files } files, { $folders } folders, { $size }
+menu-autostart = Start with Windows
+menu-about = About LBF Glance
+menu-exit = Exit
+col-name = Name
+col-size = Size
+col-packed = Packed
+archive-summary = { $files } files, { $size }

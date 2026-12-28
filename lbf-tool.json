@@ -1,0 +1,8 @@
+{
+  "name": "LBF Glance",
+  "exe": "lbfglance",
+  "package": "lbf-glance",
+  "shellextPackage": "",
+  "shellextDll": "",
+  "wingetId": "LBF-Tools.Glance"
+}
