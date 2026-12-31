@@ -493,6 +493,7 @@ impl Preview {
                     let s = (b.w as f64 / bm.w as f64).min(b.h as f64 / bm.h as f64).min(1.0);
                     let (dw, dh) = ((bm.w as f64 * s) as i32, (bm.h as f64 * s) as i32);
                     let (dx, dy) = (b.x + (b.w - dw) / 2, b.y + (b.h - dh) / 2);
+                    lbf_ui::picture::keep(dc);
                     SetStretchBltMode(dc, HALFTONE);
                     let _ = SetBrushOrgEx(dc, 0, 0, None);
                     let _ = StretchBlt(dc, dx, dy, dw, dh, Some(bm.dc), 0, 0, bm.w, bm.h, SRCCOPY);
@@ -502,6 +503,7 @@ impl Preview {
                     if let Some(t) = thumb {
                         let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
                         if !AlphaBlend(dc, b.x + (b.w - t.w) / 2, y, t.w, t.h, t.dc, 0, 0, t.w, t.h, blend).as_bool() {
+                            lbf_ui::picture::keep(dc);
                             let _ = BitBlt(dc, b.x + (b.w - t.w) / 2, y, t.w, t.h, Some(t.dc), 0, 0, SRCCOPY);
                         }
                         y += t.h + w.s(16);
