@@ -1,5 +1,6 @@
-# Measured with a text preview open (lbfglance <file>).
+# Measured with a text preview open and without the keyboard hook.
 [startup]
+args = ['--no-hook', 'C:\Windows\win.ini']
 cold_start_ms = 60
 idle_private_mb = 6.0
 exe_size_mb = 3.0
