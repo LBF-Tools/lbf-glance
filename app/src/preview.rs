@@ -1,29 +1,43 @@
 // SPDX-License-Identifier: MIT
-//! The preview window: images, text/code, folders, installed preview handlers, file info.
+//! The preview window: images, text/code, folders, installed preview handlers, file info. Files are read by `load` on other
+//! threads; the window only shows what arrives.
 
+use crate::host::Host;
+use crate::load::{self, Body, Card, Loaded, Options, Row, Thumb};
 use lbf_editor::{Editor, languages, msg::*, style};
-use lbf_i18n::{Arg, format_size, num, tr, tr_args};
-use lbf_shell::preview::{self as handler, Hosted};
+use lbf_i18n::{Arg, format_size, tr, tr_args};
+use lbf_ui::dialogs::{self, Icon};
 use lbf_ui::font::FontKind;
 use lbf_ui::layout::Rect;
-use lbf_ui::theme::TextColor;
+use lbf_ui::theme::{self, CtlKind, TextColor};
 use lbf_ui::window::{self, WindowSpec};
 use lbf_ui::{Ctl, Flow, Handler, Win};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use windows::Win32::Foundation::{LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::UI::Shell::{
-    IShellItemImageFactory, SHCreateItemFromParsingName, SHFILEINFOW, SHGFI_TYPENAME, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW, SIIGBF_BIGGERSIZEOK,
-    SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT,
-};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const CLASS: &str = "LBF.Glance.Preview";
 pub const MSG_SHOW: u32 = lbf_ui::WM_TOOL + 20;
 pub const MSG_HIDE: u32 = lbf_ui::WM_TOOL + 21;
 const MSG_FOLDER: u32 = lbf_ui::WM_TOOL + 22;
+const MSG_LOADED: u32 = lbf_ui::WM_TOOL + 23;
+const MSG_HOSTED: u32 = lbf_ui::WM_TOOL + 24;
+/// The file takes a while: say so instead of showing the one before.
+const TIMER_BUSY: usize = 1;
+/// The preview handler does not answer.
+const TIMER_SILENT: usize = 2;
+
+const SCI_SETSCROLLWIDTH: u32 = 2274;
+
+/// A preview is shown or on its way.
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub fn active() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
+}
 
 const ID_NAME: u16 = 100;
 const ID_DETAIL: u16 = 101;
@@ -31,68 +45,6 @@ const ID_OPEN: u16 = 102;
 const ID_EDITOR: u16 = 103;
 const ID_RICH: u16 = 104;
 const ID_LIST: u16 = 105;
-const ARCHIVE_EXTS: &[&str] = &["zip", "7z", "tar", "gz", "tgz", "xz", "txz", "zst", "cab", "lzh", "lha"];
-const MAX_TEXT: u64 = 8 << 20;
-
-const TEXT_EXTS: &[&str] = &[
-    "txt",
-    "log",
-    "md",
-    "markdown",
-    "csv",
-    "tsv",
-    "json",
-    "jsonc",
-    "xml",
-    "yaml",
-    "yml",
-    "toml",
-    "ini",
-    "cfg",
-    "conf",
-    "rs",
-    "c",
-    "h",
-    "cpp",
-    "hpp",
-    "cc",
-    "cs",
-    "java",
-    "kt",
-    "go",
-    "py",
-    "rb",
-    "php",
-    "js",
-    "mjs",
-    "ts",
-    "tsx",
-    "jsx",
-    "css",
-    "scss",
-    "html",
-    "htm",
-    "sql",
-    "sh",
-    "bash",
-    "ps1",
-    "psm1",
-    "bat",
-    "cmd",
-    "reg",
-    "lua",
-    "swift",
-    "srt",
-    "vtt",
-    "gitignore",
-    "editorconfig",
-    "props",
-    "csproj",
-    "sln",
-    "ftl",
-    "lock",
-];
-
 struct Bitmap {
     dc: HDC,
     bmp: HBITMAP,
@@ -141,25 +93,13 @@ fn bitmap_from(bgra: &[u8], w: i32, h: i32) -> Option<Bitmap> {
     }
 }
 
-fn wrap_hbitmap(bmp: HBITMAP) -> Option<Bitmap> {
-    let mut info = BITMAP::default();
-    // SAFETY: querying and selecting a bitmap we own.
-    unsafe {
-        GetObjectW(HGDIOBJ(bmp.0), std::mem::size_of::<BITMAP>() as i32, Some(&mut info as *mut _ as *mut _));
-        let dc = CreateCompatibleDC(None);
-        let old = SelectObject(dc, HGDIOBJ(bmp.0));
-        Some(Bitmap { dc, bmp, old, w: info.bmWidth, h: info.bmHeight.abs() })
-    }
-}
-
 enum Content {
     Empty,
     Image(Bitmap),
-    Text,
-    Markdown,
-    Archive,
-    Hosted(Hosted),
-    Info { thumb: Option<Bitmap>, lines: Vec<String> },
+    /// Text, Markdown or a list: shown by a control.
+    Control,
+    Hosted(Host),
+    Info(Card),
 }
 
 struct Ui {
@@ -220,64 +160,6 @@ pub fn create() -> Option<Win> {
         .ok()
 }
 
-fn ext_of(p: &Path) -> String {
-    p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase()
-}
-
-fn looks_text(p: &Path) -> bool {
-    if TEXT_EXTS.contains(&ext_of(p).as_str()) {
-        return true;
-    }
-    let Ok(mut f) = std::fs::File::open(p) else { return false };
-    let mut buf = [0u8; 4096];
-    let n = std::io::Read::read(&mut f, &mut buf).unwrap_or(0);
-    let b = &buf[..n];
-    if b.starts_with(&[0xFF, 0xFE]) || b.starts_with(&[0xFE, 0xFF]) || b.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        return true;
-    }
-    n > 0 && !b.contains(&0) && std::str::from_utf8(b).is_ok_and(|s| s.chars().all(|c| !c.is_control() || c.is_whitespace()))
-}
-
-fn modified_text(p: &Path) -> Option<String> {
-    let t = std::fs::metadata(p).ok()?.modified().ok()?;
-    let secs = t.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64;
-    let jdn = 2_440_588 + secs.div_euclid(86_400);
-    Some(if lbf_i18n::lang() == "fa" {
-        let d = lbf_calendar::jdn_to_jalali(jdn);
-        num(format!("{}/{:02}/{:02}", d.year, d.month, d.day))
-    } else {
-        let d = lbf_calendar::jdn_to_gregorian(jdn);
-        format!("{}-{:02}-{:02}", d.year, d.month, d.day)
-    })
-}
-
-fn type_name(p: &Path) -> String {
-    let wp = lbf_win::wide::wide_path(p);
-    let mut info = SHFILEINFOW::default();
-    // SAFETY: valid path buffer and output struct.
-    unsafe {
-        SHGetFileInfoW(
-            windows::core::PCWSTR(wp.as_ptr()),
-            windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES(0x80),
-            Some(&mut info),
-            std::mem::size_of::<SHFILEINFOW>() as u32,
-            SHGFI_TYPENAME | SHGFI_USEFILEATTRIBUTES,
-        );
-    }
-    lbf_win::from_wide(&info.szTypeName)
-}
-
-fn thumbnail(p: &Path, size: i32) -> Option<Bitmap> {
-    let wp = lbf_win::wide::wide_path(p);
-    // SAFETY: shell item and image factory calls with valid arguments; the HBITMAP is owned by the returned Bitmap.
-    unsafe {
-        let f: IShellItemImageFactory = SHCreateItemFromParsingName(windows::core::PCWSTR(wp.as_ptr()), None).ok()?;
-        let sz = SIZE { cx: size, cy: size };
-        let bmp = f.GetImage(sz, SIIGBF_RESIZETOFIT).or_else(|_| f.GetImage(sz, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)).ok()?;
-        wrap_hbitmap(bmp)
-    }
-}
-
 impl Preview {
     fn ui(&self) -> &Ui {
         self.ui.as_ref().expect("created")
@@ -305,6 +187,9 @@ impl Preview {
     }
 
     fn hide(&mut self, w: Win) {
+        ACTIVE.store(false, Ordering::Relaxed);
+        w.kill_timer(TIMER_BUSY);
+        w.kill_timer(TIMER_SILENT);
         self.unload();
         self.path = None;
         self.generation.fetch_add(1, Ordering::Relaxed);
@@ -317,140 +202,157 @@ impl Preview {
     }
 
     fn show(&mut self, w: Win, path: PathBuf) {
+        ACTIVE.store(true, Ordering::Relaxed);
         // Shell parsing APIs reject forward slashes.
-        let path = PathBuf::from(path.to_string_lossy().replace('/', "\\"));
-        self.unload();
-        let gen_ = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let path = if path.to_string_lossy().contains('/') { PathBuf::from(path.to_string_lossy().replace('/', "\\")) } else { path };
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
         w.set_title(&format!("{name} — {}", tr("app-title")));
-        let ui = self.ui();
-        ui.name.set_text(&name);
-        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        let mut detail = Vec::new();
-        let mut image_size = None;
-        // Place the window before rendering so content can use the final size.
+        self.ui().name.set_text(&lbf_i18n::ltr(&name));
+        self.ui().detail.set_text("");
+        self.path = Some(path.clone());
+        if w.is_visible() {
+            let r = w.client_rect();
+            self.layout(w, r);
+        }
+        w.kill_timer(TIMER_SILENT);
+        w.set_timer(TIMER_BUSY, 200);
+        self.start_loading(w, path, true);
+    }
+
+    fn start_loading(&self, w: Win, path: PathBuf, handlers: bool) {
+        let gen_ = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
         let (cx, cy) = window::cursor_pos();
         let area = window::work_area_at(cx, cy);
-        if path.is_dir() {
-            self.content = Content::Info { thumb: thumbnail(&path, w.s(128)), lines: vec![tr("kind-folder"), tr("folder-counting")] };
-            self.count_folder(w, path.clone(), gen_);
-        } else if lbf_imaging::is_image(&path) {
-            match lbf_imaging::decode(&path, area.w.max(area.h) as u32) {
-                Ok(img) => {
-                    detail.push(lbf_i18n::ltr(&format!("{} × {}", num(img.orig_width), num(img.orig_height))));
-                    image_size = Some((img.width as i32, img.height as i32));
-                    // Composite premultiplied pixels over the window background.
-                    let bg = lbf_ui::theme::palette().bg.0;
-                    let (br, bgc, bb) = (bg & 0xFF, (bg >> 8) & 0xFF, (bg >> 16) & 0xFF);
-                    let mut px = img.pixels;
-                    for p in px.as_chunks_mut::<4>().0 {
-                        let inv = 255 - p[3] as u32;
-                        p[0] = (p[0] as u32 + bb * inv / 255) as u8;
-                        p[1] = (p[1] as u32 + bgc * inv / 255) as u8;
-                        p[2] = (p[2] as u32 + br * inv / 255) as u8;
-                        p[3] = 255;
-                    }
-                    if let Some(b) = bitmap_from(&px, img.width as i32, img.height as i32) {
-                        self.content = Content::Image(b);
-                    }
-                }
-                Err(e) => self.content = Content::Info { thumb: thumbnail(&path, w.s(256)), lines: vec![type_name(&path), e] },
+        let pal = theme::palette();
+        let rgb = |c: u32| ((c & 0xFF) as u8, ((c >> 8) & 0xFF) as u8, ((c >> 16) & 0xFF) as u8);
+        let code = if theme::is_dark() { (230, 160, 110) } else { (163, 21, 21) };
+        let options = Options {
+            side: area.w.max(area.h) as u32,
+            thumb: w.s(256),
+            bg: rgb(pal.bg.0),
+            markdown: [rgb(pal.fg.0), rgb(pal.muted.0), code, rgb(pal.accent.0)],
+            handlers,
+        };
+        let ui = w.handle();
+        let current = Arc::clone(&self.generation);
+        std::thread::spawn(move || {
+            let _com = lbf_win::com::ComGuard::sta();
+            let loaded = load::load(path, &options);
+            if current.load(Ordering::Relaxed) == gen_ {
+                ui.post(MSG_LOADED, (gen_, loaded));
             }
-        } else if matches!(ext_of(&path).as_str(), "md" | "markdown") && size <= MAX_TEXT {
-            let bytes = std::fs::read(&path).unwrap_or_default();
-            let (text, _) = lbf_text::encoding::decode(&bytes);
-            let pal = lbf_ui::theme::palette();
-            let rgb = |c: u32| ((c & 0xFF) as u8, ((c >> 8) & 0xFF) as u8, ((c >> 16) & 0xFF) as u8);
-            let code = if lbf_ui::theme::is_dark() { (230, 160, 110) } else { (163, 21, 21) };
-            let rtf = crate::markdown::to_rtf(&text, [rgb(pal.fg.0), rgb(pal.muted.0), code, rgb(pal.accent.0)]);
-            let rich = ui.rich(w);
-            set_rtf(rich, pal.bg.0, &rtf);
-            rich.show(true);
-            detail.push("Markdown".into());
-            self.content = Content::Markdown;
-        } else if ARCHIVE_EXTS.contains(&ext_of(&path).as_str()) && lbf_archive::detect(&path).is_some() {
-            match lbf_archive::list(&path, None) {
-                Ok(entries) => {
-                    let files = entries.iter().filter(|e| !e.is_dir).count();
-                    let total: u64 = entries.iter().map(|e| e.size).sum();
-                    for e in entries.iter().take(5000) {
-                        let s = if e.is_dir { String::new() } else { format_size(e.size) };
-                        let p = if e.packed > 0 && !e.is_dir { format_size(e.packed) } else { String::new() };
-                        ui.list(w).push_row(&[&lbf_i18n::ltr(&e.name), &s, &p]);
-                    }
-                    ui.list(w).ctl().show(true);
-                    detail.push(tr_args("archive-summary", &[("files", Arg::Str(num(files))), ("size", Arg::from(format_size(total)))]));
-                    self.content = Content::Archive;
-                }
-                Err(e) => self.content = Content::Info { thumb: thumbnail(&path, w.s(256)), lines: vec![type_name(&path), e.to_string()] },
+        });
+    }
+
+    /// Shows what was read. `gen_` is still the current one.
+    fn loaded(&mut self, w: Win, gen_: u64, l: Loaded) {
+        w.kill_timer(TIMER_BUSY);
+        self.unload();
+        // In Persian every part is an island: a number after "UTF-8" would be drawn as a piece of it.
+        let dot = if lbf_i18n::is_rtl() { "\u{200F}  ·  \u{200F}" } else { "  ·  " };
+        self.ui().detail.set_text(&l.detail.join(dot));
+        let mut size = None;
+        let mut handler = None;
+        self.content = match l.body {
+            Body::Image { bgra, w: iw, h: ih } => {
+                size = Some((iw, ih));
+                bitmap_from(&bgra, iw, ih).map_or(Content::Empty, Content::Image)
             }
-        } else if size <= MAX_TEXT * 4 && (TEXT_EXTS.contains(&ext_of(&path).as_str()) || (handler::handler_for(&path).is_none() && looks_text(&path))) {
-            let mut bytes = Vec::new();
-            if let Ok(f) = std::fs::File::open(&path) {
-                let _ = std::io::Read::read_to_end(&mut std::io::Read::take(f, MAX_TEXT), &mut bytes);
+            Body::Text(text) => {
+                self.show_text(&l.path, &text);
+                Content::Control
             }
-            let (mut text, enc) = lbf_text::encoding::decode(&bytes);
-            if size > MAX_TEXT {
-                text.push_str("\n…");
+            Body::Rich(rtf) => {
+                let rich = self.ui().rich(w);
+                set_rtf(rich, theme::palette().bg.0, &rtf);
+                theme::apply_control(rich.0, CtlKind::ListView); // dark scroll bars
+                rich.show(true);
+                Content::Control
             }
-            detail.push(enc.label().to_string());
-            if let Some(ed) = ui.editor {
-                let lang = languages::for_path(&path);
-                style::apply(ed, lang, lbf_ui::theme::is_dark(), "Consolas", 10);
-                ed.send(SCI_SETREADONLY, 0, 0);
-                ed.set_text(&text);
-                ed.send(SCI_SETREADONLY, 1, 0);
-                ed.send(SCI_EMPTYUNDOBUFFER, 0, 0);
-                if lang.lexer.is_some() {
-                    detail.push(lang.name.to_string());
-                }
-                // SAFETY: own child window.
-                unsafe {
-                    let _ = ShowWindow(ed.0, SW_SHOWNA);
-                }
-                self.content = Content::Text;
+            Body::Archive(rows) => {
+                self.show_rows(w, &rows);
+                Content::Control
             }
+            Body::Handler(clsid) => {
+                handler = Some(clsid);
+                Content::Empty
+            }
+            Body::Folder(card) => {
+                self.count_folder(w, l.path.clone(), gen_);
+                Content::Info(card)
+            }
+            Body::Card(card) => Content::Info(card),
+        };
+        self.appear(w, size);
+        if let Some(clsid) = handler {
+            // It needs the final rectangle.
+            let ui = w.handle();
+            let host = Host::open(clsid, l.path, w.hwnd, self.body_rect(), move |ok| {
+                ui.post(MSG_HOSTED, (gen_, ok));
+            });
+            self.content = Content::Hosted(host);
+            w.set_timer(TIMER_SILENT, 4000);
         }
-        // Anything else: an installed preview handler or the info card (decided after layout below).
-        if !path.is_dir() {
-            detail.push(format_size(size));
+        w.invalidate();
+    }
+
+    fn show_text(&self, path: &std::path::Path, text: &str) {
+        let Some(ed) = self.ui().editor else { return };
+        let lang = languages::for_path(path);
+        style::apply(ed, lang, theme::is_dark(), "Consolas", 10);
+        ed.send(SCI_SETREADONLY, 0, 0);
+        ed.set_text(text);
+        ed.send(SCI_SETREADONLY, 1, 0);
+        ed.send(SCI_EMPTYUNDOBUFFER, 0, 0);
+        // As wide as the text; it grows by itself.
+        ed.send(SCI_SETSCROLLWIDTH, 1, 0);
+        theme::apply_control(ed.0, CtlKind::ListView); // dark scroll bars
+        // SAFETY: own child window.
+        unsafe {
+            let _ = ShowWindow(ed.0, SW_SHOWNA);
         }
-        if let Some(m) = modified_text(&path) {
-            detail.push(m);
+    }
+
+    fn show_rows(&self, w: Win, rows: &[Row]) {
+        let list = self.ui().list(w);
+        // SAFETY: drawing is switched off while thousands of rows are added.
+        let redraw = |on: usize| unsafe { SendMessageW(list.ctl().0, WM_SETREDRAW, Some(WPARAM(on)), None) };
+        redraw(0);
+        for [name, size, packed] in rows {
+            list.push_row(&[name, size, packed]);
         }
-        self.ui().detail.set_text(&detail.join("  ·  "));
-        // Size: images fit their aspect; everything else gets a document-sized window.
-        let (mut ww, mut wh) = (area.w * 55 / 100, area.h * 70 / 100);
-        if let Some((iw, ih)) = image_size {
-            let header = w.s(52);
-            let s = ((area.w * 80 / 100) as f64 / iw as f64).min(((area.h * 80 / 100 - header) as f64) / ih as f64).min(1.0);
-            ww = ((iw as f64 * s) as i32).max(w.s(360));
-            wh = (ih as f64 * s) as i32 + header + w.s(40);
-        }
+        redraw(1);
+        list.ctl().show(true);
+    }
+
+    /// Shows the window, the first time in a size that suits the content: pictures as large as they are, everything else
+    /// like a page.
+    fn appear(&mut self, w: Win, image: Option<(i32, i32)>) {
         if !w.is_visible() {
+            let (cx, cy) = window::cursor_pos();
+            let area = window::work_area_at(cx, cy);
+            let (mut ww, mut wh) = (area.w * 55 / 100, area.h * 70 / 100);
+            if let Some((iw, ih)) = image {
+                let header = w.s(52);
+                let s = ((area.w * 80 / 100) as f64 / iw as f64).min(((area.h * 80 / 100 - header) as f64) / ih as f64).min(1.0);
+                ww = ((iw as f64 * s) as i32).max(w.s(360));
+                wh = (ih as f64 * s) as i32 + header + w.s(40);
+            }
             w.set_bounds(Rect::new(area.x + (area.w - ww) / 2, area.y + (area.h - wh) / 2, ww, wh));
         }
-        self.path = Some(path.clone());
         // SAFETY: show on top without stealing focus from Explorer (arrow keys keep working there).
         unsafe {
             let _ = SetWindowPos(w.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
         }
         let r = w.client_rect();
         self.layout(w, r);
-        // Preview handlers need the final body rectangle.
-        if matches!(self.content, Content::Empty) {
-            if let Some(clsid) = handler::handler_for(&path)
-                && let Some(h) = Hosted::open(&clsid, &path, w.hwnd, self.body_rect())
-            {
-                self.content = Content::Hosted(h);
-            }
-            if matches!(self.content, Content::Empty) {
-                self.content = Content::Info { thumb: thumbnail(&path, w.s(256)), lines: vec![type_name(&path)] };
-            }
-        }
-        w.invalidate();
     }
 
+    fn say(&mut self, w: Win, text: &str) {
+        self.unload();
+        self.content = Content::Info(Card { thumb: None, lines: vec![text.to_string()] });
+        w.invalidate();
+    }
     fn count_folder(&self, w: Win, path: PathBuf, gen_: u64) {
         let ui = w.handle();
         let current = Arc::clone(&self.generation);
@@ -485,7 +387,7 @@ impl Preview {
 
     fn paint(&self, w: Win, dc: HDC) {
         let b = self.body;
-        let pal = lbf_ui::theme::palette();
+        let pal = theme::palette();
         // SAFETY: GDI drawing; created objects deleted.
         unsafe {
             match &self.content {
@@ -498,9 +400,9 @@ impl Preview {
                     let _ = SetBrushOrgEx(dc, 0, 0, None);
                     let _ = StretchBlt(dc, dx, dy, dw, dh, Some(bm.dc), 0, 0, bm.w, bm.h, SRCCOPY);
                 }
-                Content::Info { thumb, lines } => {
+                Content::Info(Card { thumb, lines }) => {
                     let mut y = b.y + b.h / 5;
-                    if let Some(t) = thumb {
+                    if let Some(t) = thumb.as_ref().and_then(Selected::new) {
                         let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
                         if !AlphaBlend(dc, b.x + (b.w - t.w) / 2, y, t.w, t.h, t.dc, 0, 0, t.w, t.h, blend).as_bool() {
                             lbf_ui::picture::keep(dc);
@@ -521,7 +423,6 @@ impl Preview {
                 }
                 _ => {}
             }
-            let _ = COLORREF(0);
         }
     }
 }
@@ -583,7 +484,12 @@ impl Handler for Preview {
             ID_OPEN => {
                 if let Some(p) = self.path.clone() {
                     self.hide(w);
-                    let _ = lbf_win::process::open_with_shell(&p.display().to_string());
+                    if let Err(e) = lbf_win::process::open_with_shell(&p.display().to_string()) {
+                        // 1223: the user said no to a question of Windows.
+                        if e.code().0 as u32 & 0xFFFF != 1223 {
+                            dialogs::message(None, &tr_args("err-read", &[("error", Arg::from(e.message()))]), &tr("app-title"), Icon::Warning);
+                        }
+                    }
                 }
             }
             2 => self.hide(w),
@@ -599,16 +505,33 @@ impl Handler for Preview {
                 self.show(w, p);
             }
             MSG_HIDE => self.hide(w),
+            MSG_LOADED => {
+                // SAFETY: MSG_LOADED is only posted with this tuple.
+                let (g, l) = unsafe { lbf_ui::post::take::<(u64, Loaded)>(lparam) };
+                if g == self.generation.load(Ordering::Relaxed) {
+                    self.loaded(w, g, l);
+                }
+            }
+            MSG_HOSTED => {
+                // SAFETY: MSG_HOSTED is only posted with this tuple.
+                let (g, ok) = unsafe { lbf_ui::post::take::<(u64, bool)>(lparam) };
+                if g == self.generation.load(Ordering::Relaxed) {
+                    w.kill_timer(TIMER_SILENT);
+                    match (&self.content, &self.path) {
+                        (Content::Hosted(h), _) if ok => h.set_rect(self.body_rect()),
+                        (Content::Hosted(_), Some(p)) => self.start_loading(w, p.clone(), false),
+                        _ => {}
+                    }
+                }
+            }
             MSG_FOLDER => {
                 // SAFETY: MSG_FOLDER is only posted with this tuple.
                 let (g, files, dirs, bytes, complete) = unsafe { lbf_ui::post::take::<(u64, u64, u64, u64, bool)>(lparam) };
                 if g == self.generation.load(Ordering::Relaxed)
-                    && let Content::Info { lines, .. } = &mut self.content
+                    && let Content::Info(Card { lines, .. }) = &mut self.content
                 {
-                    let mut s = tr_args(
-                        "folder-summary",
-                        &[("files", Arg::Str(num(files))), ("folders", Arg::Str(num(dirs))), ("size", Arg::from(format_size(bytes)))],
-                    );
+                    let count = |id, n: u64| tr_args(id, &[("count", Arg::Int(n as i64))]);
+                    let mut s = format!("{} · {} · {}", count("archive-files", files), count("folder-folders", dirs), format_size(bytes));
                     if !complete {
                         s = format!("≥ {s}");
                     }
@@ -618,6 +541,19 @@ impl Handler for Preview {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn on_timer(&mut self, w: Win, id: usize) {
+        w.kill_timer(id);
+        if id == TIMER_BUSY && active() {
+            self.say(w, &tr("working"));
+            self.appear(w, None);
+        } else if id == TIMER_SILENT
+            && let (Content::Hosted(_), Some(p)) = (&self.content, &self.path)
+        {
+            // Its thread is left alone; whatever it still answers is ignored.
+            self.start_loading(w, p.clone(), false);
         }
     }
 
@@ -641,13 +577,39 @@ impl Handler for Preview {
     }
 
     fn on_destroy(&mut self, _w: Win) {
-        self.unload();
+        if let Content::Hosted(h) = std::mem::replace(&mut self.content, Content::Empty) {
+            h.close_and_wait();
+        }
     }
 }
 
-pub fn visible(h: HWND) -> bool {
-    // SAFETY: plain query.
-    unsafe { IsWindowVisible(h).as_bool() }
+/// A shell bitmap selected into a device context for painting.
+struct Selected<'a> {
+    dc: HDC,
+    old: HGDIOBJ,
+    w: i32,
+    h: i32,
+    _bitmap: &'a Thumb,
+}
+
+impl Selected<'_> {
+    fn new(t: &Thumb) -> Option<Selected<'_>> {
+        // SAFETY: the bitmap outlives the device context, which is deleted on drop.
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            (!dc.is_invalid()).then(|| Selected { dc, old: SelectObject(dc, HGDIOBJ(t.bitmap().0)), w: t.w, h: t.h, _bitmap: t })
+        }
+    }
+}
+
+impl Drop for Selected<'_> {
+    fn drop(&mut self) {
+        // SAFETY: objects of `new`.
+        unsafe {
+            SelectObject(self.dc, self.old);
+            let _ = DeleteDC(self.dc);
+        }
+    }
 }
 
 /// Loads RTF into a RichEdit with EM_STREAMIN (keeps all formatting).

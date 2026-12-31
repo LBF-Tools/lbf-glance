@@ -6,7 +6,7 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CLSCTX_LOCAL_SERVER, CoCreateInstance, IDispatch, IServiceProvider};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Shell::*;
-use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, IsWindowVisible};
+use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, IsWindow, IsWindowVisible};
 use windows::core::Interface;
 
 pub fn class_of(h: HWND) -> String {
@@ -14,6 +14,11 @@ pub fn class_of(h: HWND) -> String {
     // SAFETY: valid buffer.
     let n = unsafe { GetClassNameW(h, &mut buf) } as usize;
     String::from_utf16_lossy(&buf[..n])
+}
+
+pub fn exists(h: HWND) -> bool {
+    // SAFETY: plain query.
+    unsafe { !h.is_invalid() && IsWindow(Some(h)).as_bool() }
 }
 
 fn folder_view(disp: &IDispatch) -> Option<IFolderView2> {

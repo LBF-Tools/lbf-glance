@@ -4,7 +4,9 @@
 
 mod explorer;
 mod gui;
-
+mod hook;
+mod host;
+mod load;
 mod markdown;
 mod preview;
 
@@ -15,7 +17,9 @@ pub const WINDOW_CLASS: &str = "LBF.Glance.Main";
 const FTL: &[(&str, &str)] = &[("en", include_str!("../i18n/en/lbfglance.ftl")), ("fa", include_str!("../i18n/fa/lbfglance.ftl"))];
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // Names of files relative to the current folder: neither the shell nor the running instance knows that folder.
+    let args: Vec<String> =
+        std::env::args().skip(1).map(|a| if a.starts_with("--") { a } else { std::path::absolute(&a).map(|p| p.display().to_string()).unwrap_or(a) }).collect();
     let paths = AppPaths::new(TOOL.id);
     let mut common: CommonSettings = cfg::load(&paths.common_file);
     if let Ok(l) = std::env::var("LBF_LANG") {
@@ -30,11 +34,8 @@ fn main() {
     lbf_core::crash::install(TOOL, &paths);
     let instance = single_instance::SingleInstance::acquire(TOOL.id);
     if !instance.is_primary() {
-        let fwd: Vec<String> = args
-            .iter()
-            .map(|a| if a.starts_with("--") { a.clone() } else { std::path::absolute(a).map(|p| p.display().to_string()).unwrap_or_else(|_| a.clone()) })
-            .collect();
-        single_instance::forward_to_primary(WINDOW_CLASS, &fwd);
+        // Without any argument nothing would arrive.
+        single_instance::forward_to_primary(WINDOW_CLASS, &if args.is_empty() { vec!["--hello".to_string()] } else { args });
         return;
     }
     let _com = lbf_win::com::ComGuard::sta();

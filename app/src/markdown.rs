@@ -8,6 +8,8 @@ fn esc(s: &str, out: &mut String) {
             '\\' => out.push_str("\\\\"),
             '{' => out.push_str("\\{"),
             '}' => out.push_str("\\}"),
+            '\t' => out.push_str("\\tab "),
+            c if c.is_ascii_control() => {} // a zero would end the text here
             c if (c as u32) < 128 => out.push(c),
             c => {
                 let mut buf = [0u16; 2];
@@ -23,9 +25,18 @@ fn is_rtl(s: &str) -> bool {
     s.chars().find(|c| c.is_alphabetic()).is_some_and(|c| matches!(c as u32, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF))
 }
 
+/// How far the end of a mark is searched: a line of a million unclosed brackets must not take minutes.
+const MAX_SPAN: usize = 1000;
+
 /// Inline markup: **bold**, *italic* / _italic_, `code`, [text](url), ![alt](img).
 fn inline(s: &str, out: &mut String) {
-    let chars: Vec<char> = s.chars().collect();
+    inline_chars(&s.chars().collect::<Vec<char>>(), out);
+}
+
+fn inline_chars(chars: &[char], out: &mut String) {
+    let find = |from: usize, end: &[char]| chars[from.min(chars.len())..].windows(end.len()).take(MAX_SPAN).position(|w| w == end).map(|p| from + p);
+    // `snake_case` is a name, not emphasis: an underscore counts only at the edge of a word.
+    let word = |i: Option<usize>| i.and_then(|i| chars.get(i)).is_some_and(|c| c.is_alphanumeric());
     let mut i = 0;
     let mut text = String::new();
     let flush = |text: &mut String, out: &mut String| {
@@ -33,71 +44,75 @@ fn inline(s: &str, out: &mut String) {
         text.clear();
     };
     while i < chars.len() {
-        let rest: String = chars[i..].iter().collect();
-        if rest.starts_with("**") || rest.starts_with("__") {
-            let m = &rest[..2];
-            if let Some(end) = rest[2..].find(m) {
+        let c = chars[i];
+        if c == '\\' && chars.get(i + 1).is_some_and(char::is_ascii_punctuation) {
+            text.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        if (c == '*' || c == '_') && !(c == '_' && word(i.checked_sub(1))) {
+            // Two of them: bold; one: italic. The mark is followed by text, not by a space ("2 * 3").
+            let n = if chars.get(i + 1) == Some(&c) { 2 } else { 1 };
+            let start = i + n;
+            if chars.get(start).is_some_and(|x| !x.is_whitespace() && *x != c)
+                && let Some(end) = find(start, &[c, c][..n]).filter(|e| c != '_' || !word(Some(e + n)))
+            {
                 flush(&mut text, out);
-                out.push_str("{\\b ");
-                inline(&rest[2..2 + end], out);
+                out.push_str(if n == 2 { "{\\b " } else { "{\\i " });
+                inline_chars(&chars[start..end], out);
                 out.push('}');
-                i += 4 + rest[2..2 + end].chars().count();
+                i = end + n;
                 continue;
             }
+            // Both characters are text, not the second one a new mark.
+            text.extend(&chars[i..start]);
+            i = start;
+            continue;
         }
-        if (chars[i] == '*' || chars[i] == '_') && i + 1 < chars.len() && !chars[i + 1].is_whitespace() {
-            let m = chars[i];
-            if let Some(end) = chars[i + 1..].iter().position(|c| *c == m) {
-                flush(&mut text, out);
-                out.push_str("{\\i ");
-                let inner: String = chars[i + 1..i + 1 + end].iter().collect();
-                inline(&inner, out);
-                out.push('}');
-                i += end + 2;
-                continue;
-            }
-        }
-        if chars[i] == '`'
-            && let Some(end) = chars[i + 1..].iter().position(|c| *c == '`')
+        if c == '`'
+            && let Some(end) = find(i + 1, &['`'])
         {
             flush(&mut text, out);
             out.push_str("{\\f1\\cf3 ");
-            esc(&chars[i + 1..i + 1 + end].iter().collect::<String>(), out);
+            esc(&chars[i + 1..end].iter().collect::<String>(), out);
             out.push('}');
-            i += end + 2;
+            i = end + 1;
             continue;
         }
         if chars[i] == '[' || (chars[i] == '!' && chars.get(i + 1) == Some(&'[')) {
             let start = if chars[i] == '!' { i + 1 } else { i };
-            if let Some(close) = chars[start..].iter().position(|c| *c == ']') {
-                let close = start + close;
-                if chars.get(close + 1) == Some(&'(')
-                    && let Some(endp) = chars[close + 2..].iter().position(|c| *c == ')')
-                {
-                    flush(&mut text, out);
-                    let label: String = chars[start + 1..close].iter().collect();
-                    let url: String = chars[close + 2..close + 2 + endp].iter().collect();
-                    out.push_str("{\\cf4\\ul ");
-                    inline(&label, out);
-                    out.push('}');
-                    if !url.starts_with('#') && label != url {
-                        out.push_str("{\\cf2  (");
-                        esc(&url, out);
-                        out.push_str(")}");
-                    }
-                    i = close + 3 + endp;
-                    continue;
+            if let Some(close) = find(start, &[']'])
+                && chars.get(close + 1) == Some(&'(')
+                && let Some(end) = find(close + 2, &[')'])
+            {
+                flush(&mut text, out);
+                let label: String = chars[start + 1..close].iter().collect();
+                let url: String = chars[close + 2..end].iter().collect();
+                out.push_str("{\\cf4\\ul ");
+                inline_chars(&chars[start + 1..close], out);
+                out.push('}');
+                if !url.starts_with('#') && label != url {
+                    out.push_str("{\\cf2  (");
+                    esc(&url, out);
+                    out.push_str(")}");
                 }
-            }
-        }
-        if chars[i] == '<' {
-            // Drop inline HTML tags.
-            if let Some(end) = chars[i..].iter().position(|c| *c == '>') {
-                i += end + 1;
+                i = end + 1;
                 continue;
             }
         }
-        text.push(chars[i]);
+        // Drop inline HTML tags — but not "a < b", and an address in brackets stays.
+        if c == '<'
+            && chars.get(i + 1).is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, '/' | '!'))
+            && let Some(end) = find(i, &['>'])
+        {
+            let inside: String = chars[i + 1..end].iter().collect();
+            if !inside.contains(char::is_whitespace) && (inside.contains("://") || inside.contains('@')) {
+                text.push_str(&inside);
+            }
+            i = end + 1;
+            continue;
+        }
+        text.push(c);
         i += 1;
     }
     esc(&text, out);
@@ -208,5 +223,35 @@ mod tests {
         assert!(!r.contains("script"));
         assert!(r.contains("\\rtlpar\\qr"));
         assert!(r.contains("\\u9745?")); // ☑
+    }
+
+    /// The RTF of one line without the paragraph around it.
+    fn one(s: &str) -> String {
+        let mut out = String::new();
+        inline(s, &mut out);
+        out
+    }
+
+    #[test]
+    fn only_marks_are_marks() {
+        assert_eq!(one("call my_file_name(a_b)"), "call my_file_name(a_b)");
+        assert_eq!(one("if a < b && c > d"), "if a < b && c > d");
+        assert_eq!(one("2 * 3 * 4"), "2 * 3 * 4");
+        assert_eq!(one(r"\*not\* \_this\_"), "*not* _this_");
+        assert_eq!(one("see <https://x.y/z> or <a@b.c><br/>"), "see https://x.y/z or a@b.c");
+        assert_eq!(one("_it_ *it* __b__ **b _i_**"), "{\\i it} {\\i it} {\\b b} {\\b b {\\i i}}");
+        assert_eq!(one("a ** b and `x*y*z`"), "a ** b and {\\f1\\cf3 x*y*z}");
+        assert_eq!(one("[a_b](u) ![pic](p.png)"), "{\\cf4\\ul a_b}{\\cf2  (u)} {\\cf4\\ul pic}{\\cf2  (p.png)}");
+        assert_eq!(one("a\0b\tc"), "ab\\tab c");
+    }
+
+    #[test]
+    fn strange_files_are_quick() {
+        let c = [(0, 0, 0); 4];
+        let t = std::time::Instant::now();
+        for s in ["*", "_", "**a", "[", "[a](", "<", "<a", "`", "*_", "!["] {
+            let _ = to_rtf(&s.repeat(50_000 / s.len()), c);
+        }
+        assert!(t.elapsed().as_secs() < 20, "{:?}", t.elapsed());
     }
 }
