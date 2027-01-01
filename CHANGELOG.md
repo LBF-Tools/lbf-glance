@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 — unreleased
+## 0.1.0 — 2027-01-01
 
 - Space in Explorer (incl. Windows 11 tabs) and on the desktop previews the selection; arrow keys follow, Esc/Space/Enter close.
 - Renderers: WIC images, Scintilla text/code with encoding detection, out-of-process shell preview handlers (PDF, Office…), folder summary, icon/info card.
